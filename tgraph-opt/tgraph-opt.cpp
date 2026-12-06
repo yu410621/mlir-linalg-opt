@@ -3,8 +3,10 @@
 #include "mlir/InitAllPasses.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "TGraph/TGraphDialect.h"
+#include "TGraph/TGraphPasses.h"
 int main(int argc, char **argv) {
   mlir::registerAllPasses();
+  mlir::tgraph::registerTGraphPasses();
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);
   registry.insert<mlir::tgraph::TGraphDialect>();
