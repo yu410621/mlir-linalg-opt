@@ -2,6 +2,7 @@ add_mlir_dialect_library(MLIRTGraph
   TGraphDialect.cpp
   TGraphOps.cpp
   OptimizeTGraphPass.cpp
+  ConvertTGraphToLinalg.cpp
   ADDITIONAL_HEADER_DIRS
   ${PROJECT_SOURCE_DIR}/include/TGraph
   DEPENDS
@@ -12,5 +13,7 @@ add_mlir_dialect_library(MLIRTGraph
   MLIRInferTypeOpInterface
   MLIRFuncDialect
   MLIRArithDialect
+  MLIRLinalgDialect
+  MLIRTensorDialect
   MLIRTransforms
 )
