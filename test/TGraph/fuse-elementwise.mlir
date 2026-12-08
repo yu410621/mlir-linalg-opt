@@ -1,4 +1,4 @@
-// RUN: tgraph-opt %s --pass-pipeline="builtin.module(convert-tgraph-to-linalg,func.func(tgraph-linalg-tile-and-fuse{tile-sizes=0,0 tile-k=0 fuse-elementwise=true}),canonicalize)" | FileCheck %s
+// RUN: tgraph-opt %s --pass-pipeline="builtin.module(convert-tgraph-to-linalg,func.func(tgraph-linalg-tile-and-fuse{tile-sizes=0,0 tile-k=0 fuse-elementwise=true interchange-ikj=false}),canonicalize)" | FileCheck %s
 // CHECK-LABEL: func.func @fuse_bias_add_and_relu
 func.func @fuse_bias_add_and_relu(
     %A: tensor<64x64xf32>,

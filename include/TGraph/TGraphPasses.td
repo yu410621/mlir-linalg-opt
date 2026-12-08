@@ -14,7 +14,7 @@ def ConvertTGraphToLinalgPass : Pass<"convert-tgraph-to-linalg", "::mlir::Module
   ];
 }
 def LinalgTileAndFusePass : Pass<"tgraph-linalg-tile-and-fuse", "::mlir::func::FuncOp"> {
-  let summary = "Fuses elementwise consumers and tiles+fuses Linalg producers on tensors before bufferization.";
+  let summary = "Fuses elementwise consumers, tiles+fuses Linalg producers, and optionally interchanges matmul to (i,k,j).";
   let dependentDialects = [
     "::mlir::linalg::LinalgDialect",
     "::mlir::scf::SCFDialect",
@@ -23,10 +23,14 @@ def LinalgTileAndFusePass : Pass<"tgraph-linalg-tile-and-fuse", "::mlir::func::F
   let options = [
     ListOption<"tileSizes", "tile-sizes", "int64_t",
                "2D spatial tile sizes [tileM, tileN] for the root consumer">,
-    Option<"tileK", "tile-k", "int64_t", /*default=*/"16",
+    Option<"tileK", "tile-k", "int64_t", /*default=*/"64",
            "Reduction dimension K tile size for inner matmul (0 disables K tiling)">,
     Option<"fuseElementwise", "fuse-elementwise", "bool", /*default=*/"true",
-           "Fuse adjacent elementwise linalg.generic ops before tiling">
+           "Fuse adjacent elementwise linalg.generic ops before tiling">,
+    Option<"fuseProducer", "fuse-producer", "bool", /*default=*/"true",
+           "Fuse MatMul producer into consumer tile loop (false = tile MatMul standalone for ablation)">,
+    Option<"interchangeIkj", "interchange-ikj", "bool", /*default=*/"true",
+           "Generalize and interchange MatMul loops from (i,j,k) to unit-stride (i,k,j)">
   ];
 }
 #endif // TGRAPH_PASSES

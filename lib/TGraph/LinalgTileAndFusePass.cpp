@@ -7,27 +7,37 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/TilingInterface.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-
 namespace mlir::tgraph {
 #define GEN_PASS_DEF_LINALGTILEANDFUSEPASS
 #include "TGraph/TGraphPasses.h.inc"
-
 namespace {
-
+// 将 linalg.matmul 泛化为 linalg.generic 并置换循环顺序 (M, N, K) -> (M, K, N)，
+// 使最内层 j 循环沿行连续顺序访问 B[k, j] 与 C[i, j]，消除 4KB 列跨步组冲突并激活 AVX2 向量化。
+static LogicalResult interchangeAllMatmulsToIkj(func::FuncOp funcOp,
+                                                IRRewriter &rewriter) {
+  SmallVector<linalg::MatmulOp> matmuls;
+  funcOp.walk([&](linalg::MatmulOp mm) { matmuls.push_back(mm); });
+  for (linalg::MatmulOp mm : matmuls) {
+    rewriter.setInsertionPoint(mm);
+    FailureOr<linalg::GenericOp> gen = linalg::generalizeNamedOp(rewriter, mm);
+    if (failed(gen))
+      return failure();
+    FailureOr<linalg::GenericOp> swapped =
+        linalg::interchangeGenericOp(rewriter, *gen, {0, 2, 1});
+    if (failed(swapped))
+      return failure();
+  }
+  return success();
+}
 struct LinalgTileAndFusePass
     : public impl::LinalgTileAndFusePassBase<LinalgTileAndFusePass> {
   using impl::LinalgTileAndFusePassBase<
       LinalgTileAndFusePass>::LinalgTileAndFusePassBase;
-
   void runOnOperation() override {
     func::FuncOp funcOp = getOperation();
     MLIRContext *ctx = &getContext();
-
-    // =========================================================================
-    // Step 1：逐元素算子融合（Elementwise Fusion）
-    // 将相邻的 Bias Add 与 ReLU 两个 linalg.generic 合并为单个 linalg.generic！
-    // 控制策略：仅当上游生产者只有一个消费者（hasOneUse）时融合，避免重复计算。
-    // =========================================================================
+    IRRewriter rewriter(ctx);
+    // Step 1: 单消费者逐元素算子融合（Bias Add + ReLU 合一）
     if (fuseElementwise) {
       RewritePatternSet fusionPatterns(ctx);
       linalg::ControlFusionFn controlFn = [](OpOperand *fusedOperand) {
@@ -40,96 +50,98 @@ struct LinalgTileAndFusePass
         return;
       }
     }
-
-    int64_t tileM = 16;
-    int64_t tileN = 16;
+    int64_t tileM = 0;
+    int64_t tileN = 0;
     if (tileSizes.size() >= 2) {
       tileM = tileSizes[0];
       tileN = tileSizes[1];
     }
-    if (tileM <= 0 || tileN <= 0)
-      return;
-
-    // =========================================================================
-    // Step 2：定位计算链最末端的 2D 根消费者（Root Consumer）
-    // 例如 MatMul -> (Fused BiasAdd + ReLU)，末端根消费者就是融合后的 generic。
-    // =========================================================================
-    TilingInterface rootConsumer;
-    funcOp.walk([&](linalg::LinalgOp linalgOp) {
-      if (!linalgOp.hasPureTensorSemantics())
-        return;
-      if (linalgOp.getNumLoops() < 2)
-        return;
-      if (isa<linalg::FillOp>(linalgOp.getOperation()))
-        return;
-      if (auto ti = dyn_cast<TilingInterface>(linalgOp.getOperation()))
-        rootConsumer = ti;
-    });
-
-    if (!rootConsumer)
-      return;
-
-    // =========================================================================
-    // Step 3：按 [tileM, tileN] 切分根消费者，并顺着 SSA 切片自动把上游生产者
-    // （linalg.matmul 与 linalg.fill）拉进同一个双层 scf.for 循环体内！
-    // =========================================================================
-    IRRewriter rewriter(ctx);
-    scf::SCFTilingOptions tilingOpts;
-    SmallVector<OpFoldResult> spatialTiles = {rewriter.getIndexAttr(tileM),
-                                              rewriter.getIndexAttr(tileN)};
-    // 若根消费者本身就是带归约维的 matmul（无后置逐元素算子），先把归约维补 0，
-    // 确保 linalg.fill 能合法融合进外层 (M, N) 循环！
-    unsigned numConsumerLoops = rootConsumer.getLoopIteratorTypes().size();
-    while (spatialTiles.size() < numConsumerLoops)
-      spatialTiles.push_back(rewriter.getIndexAttr(0));
-    tilingOpts.setTileSizes(spatialTiles);
-
-    scf::SCFTileAndFuseOptions tileAndFuseOpts;
-    tileAndFuseOpts.setTilingOptions(std::move(tilingOpts));
-
-    FailureOr<scf::SCFTileAndFuseResult> fusedRes =
-        scf::tileConsumerAndFuseProducersUsingSCF(rewriter, rootConsumer,
-                                                  tileAndFuseOpts);
-    if (failed(fusedRes)) {
-      signalPassFailure();
-      return;
-    }
-
-    for (auto [origVal, replVal] : fusedRes->replacements)
-      rewriter.replaceAllUsesWith(origVal, replVal);
-
-    if (rootConsumer->use_empty())
-      rewriter.eraseOp(rootConsumer);
-
-    // =========================================================================
-    // Step 4：对融合进循环内的子块 linalg.matmul 继续切分归约维 K（[0, 0, tileK]）！
-    // 使 A_tile [tileM, tileK] 与 B_tile [tileK, tileN] 全部装进 L1 数据缓存！
-    // =========================================================================
-    if (tileK > 0) {
-      SmallVector<TilingInterface> innerMatmuls;
-      for (Operation *op : fusedRes->tiledAndFusedOps) {
-        if (isa<linalg::MatmulOp>(op)) {
-          if (auto ti = dyn_cast<TilingInterface>(op))
-            innerMatmuls.push_back(ti);
+    if (tileM > 0 && tileN > 0) {
+      if (fuseProducer) {
+        // 模式 A（默认）：切分末端消费者并逆向融合 MatMul + Fill 进同一分块循环
+        TilingInterface rootConsumer;
+        funcOp.walk([&](linalg::LinalgOp linalgOp) {
+          if (!linalgOp.hasPureTensorSemantics() || linalgOp.getNumLoops() < 2)
+            return;
+          if (isa<linalg::FillOp>(linalgOp.getOperation()))
+            return;
+          if (auto ti = dyn_cast<TilingInterface>(linalgOp.getOperation()))
+            rootConsumer = ti;
+        });
+        if (rootConsumer) {
+          scf::SCFTilingOptions tilingOpts;
+          SmallVector<OpFoldResult> spatialTiles = {
+              rewriter.getIndexAttr(tileM), rewriter.getIndexAttr(tileN)};
+          unsigned numLoops = rootConsumer.getLoopIteratorTypes().size();
+          while (spatialTiles.size() < numLoops)
+            spatialTiles.push_back(rewriter.getIndexAttr(0));
+          tilingOpts.setTileSizes(spatialTiles);
+          scf::SCFTileAndFuseOptions tileAndFuseOpts;
+          tileAndFuseOpts.setTilingOptions(std::move(tilingOpts));
+          FailureOr<scf::SCFTileAndFuseResult> fusedRes =
+              scf::tileConsumerAndFuseProducersUsingSCF(rewriter, rootConsumer,
+                                                        tileAndFuseOpts);
+          if (failed(fusedRes)) {
+            signalPassFailure();
+            return;
+          }
+          for (auto [origVal, replVal] : fusedRes->replacements)
+            rewriter.replaceAllUsesWith(origVal, replVal);
+          if (rootConsumer->use_empty())
+            rewriter.eraseOp(rootConsumer);
+          if (tileK > 0) {
+            SmallVector<TilingInterface> innerMatmuls;
+            for (Operation *op : fusedRes->tiledAndFusedOps) {
+              if (isa<linalg::MatmulOp>(op))
+                if (auto ti = dyn_cast<TilingInterface>(op))
+                  innerMatmuls.push_back(ti);
+            }
+            for (TilingInterface mmOp : innerMatmuls) {
+              scf::SCFTilingOptions kOpts;
+              kOpts.setTileSizes({rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(tileK)});
+              FailureOr<scf::SCFTilingResult> kRes =
+                  scf::tileUsingSCF(rewriter, mmOp, kOpts);
+              if (succeeded(kRes))
+                rewriter.replaceOp(mmOp, kRes->replacements);
+            }
+          }
+        }
+      } else {
+        // 模式 B（消融对照）：仅对 MatMul 做三维分块，不融合尾声算子
+        SmallVector<TilingInterface> matmuls;
+        funcOp.walk([&](linalg::MatmulOp mm) {
+          if (mm.hasPureTensorSemantics())
+            if (auto ti = dyn_cast<TilingInterface>(mm.getOperation()))
+              matmuls.push_back(ti);
+        });
+        for (TilingInterface mmOp : matmuls) {
+          scf::SCFTilingOptions opts3d;
+          opts3d.setTileSizes({rewriter.getIndexAttr(tileM),
+                               rewriter.getIndexAttr(tileN),
+                               rewriter.getIndexAttr(tileK > 0 ? tileK : 0)});
+          FailureOr<scf::SCFTilingResult> res =
+              scf::tileUsingSCF(rewriter, mmOp, opts3d);
+          if (failed(res)) {
+            signalPassFailure();
+            return;
+          }
+          rewriter.replaceOp(mmOp, res->replacements);
         }
       }
-      for (TilingInterface mmOp : innerMatmuls) {
-        scf::SCFTilingOptions kOpts;
-        kOpts.setTileSizes({rewriter.getIndexAttr(0), rewriter.getIndexAttr(0),
-                            rewriter.getIndexAttr(tileK)});
-        FailureOr<scf::SCFTilingResult> kRes =
-            scf::tileUsingSCF(rewriter, mmOp, kOpts);
-        if (succeeded(kRes))
-          rewriter.replaceOp(mmOp, kRes->replacements);
+    }
+    // Step 4: 可选 (i,j,k) -> (i,k,j) 循环交换
+    if (interchangeIkj) {
+      if (failed(interchangeAllMatmulsToIkj(funcOp, rewriter))) {
+        signalPassFailure();
+        return;
       }
     }
-
-    // 触发一次贪婪清理，利用 Pure DCE 自动回收融合前遗留的旧未分块算子
     RewritePatternSet cleanupPatterns(ctx);
     if (failed(applyPatternsGreedily(funcOp, std::move(cleanupPatterns))))
       signalPassFailure();
   }
 };
-
 } // namespace
 } // namespace mlir::tgraph

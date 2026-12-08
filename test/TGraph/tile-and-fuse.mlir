@@ -1,4 +1,4 @@
-// RUN: tgraph-opt %s --pass-pipeline="builtin.module(convert-tgraph-to-linalg,func.func(tgraph-linalg-tile-and-fuse{tile-sizes=32,32 tile-k=32}),canonicalize,cse)" | FileCheck %s
+// RUN: tgraph-opt %s --pass-pipeline="builtin.module(convert-tgraph-to-linalg,func.func(tgraph-linalg-tile-and-fuse{tile-sizes=32,32 tile-k=32 interchange-ikj=false}),canonicalize,cse)" | FileCheck %s
 // CHECK-LABEL: func.func @tile_and_fuse_3d
 func.func @tile_and_fuse_3d(
     %A: tensor<128x128xf32>,
