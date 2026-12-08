@@ -3,15 +3,13 @@ add_mlir_dialect_library(MLIRTGraph
   TGraphOps.cpp
   OptimizeTGraphPass.cpp
   ConvertTGraphToLinalg.cpp
+  LinalgTileAndFusePass.cpp
   Pipelines.cpp
-
   ADDITIONAL_HEADER_DIRS
   ${PROJECT_SOURCE_DIR}/include/TGraph
-
   DEPENDS
   MLIRTGraphOpsIncGen
   MLIRTGraphPassesIncGen
-
   LINK_LIBS PUBLIC
   MLIRIR
   MLIRInferTypeOpInterface
@@ -19,7 +17,11 @@ add_mlir_dialect_library(MLIRTGraph
   MLIRArithDialect
   MLIRLinalgDialect
   MLIRLinalgTransforms
+  MLIRSCFDialect
+  MLIRSCFTransforms
   MLIRTensorDialect
+  MLIRTensorTilingInterfaceImpl
+  MLIRTilingInterface
   MLIRMemRefTransforms
   MLIRBufferizationTransforms
   MLIRBufferizationPipelines

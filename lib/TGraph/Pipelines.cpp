@@ -12,31 +12,73 @@
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Pass/PassOptions.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
 
 namespace mlir::tgraph {
 
+struct TGraphToLLVMPipelineOptions
+    : public PassPipelineOptions<TGraphToLLVMPipelineOptions> {
+  Option<bool> enableTileAndFuse{
+      *this, "enable-tile-and-fuse",
+      llvm::cl::desc("Enable elementwise fusion and SCF tile-and-fuse on tensors"),
+      llvm::cl::init(true)};
+  Option<bool> fuseElementwise{
+      *this, "fuse-elementwise",
+      llvm::cl::desc("Enable elementwise Linalg generic fusion"),
+      llvm::cl::init(true)};
+  Option<int64_t> tileM{*this, "tile-m", llvm::cl::desc("Tile size M"),
+                        llvm::cl::init(16)};
+  Option<int64_t> tileN{*this, "tile-n", llvm::cl::desc("Tile size N"),
+                        llvm::cl::init(16)};
+  Option<int64_t> tileK{*this, "tile-k", llvm::cl::desc("Tile size K"),
+                        llvm::cl::init(16)};
+};
+
 void registerTGraphPipelines() {
-  PassPipelineRegistration<>(
+  PassPipelineRegistration<TGraphToLLVMPipelineOptions>(
       "tgraph-to-llvm",
       "End-to-end lowering pipeline from TGraph tensor ops to executable LLVM dialect IR",
-      [](OpPassManager &pm) {
-        // 第 1 站：TGraph 图级代数化简（消除双重/恒等转置）
+      [](OpPassManager &pm, const TGraphToLLVMPipelineOptions &opts) {
+        // 1. TGraph 图级转置代数化简
         pm.addNestedPass<func::FuncOp>(createOptimizeTGraphPass());
         pm.addPass(createCanonicalizerPass());
 
-        // 第 2 站：100% 合法化降级至结构化 Linalg（仍在无别名负担的 tensor 层！）
-        // 👉 注意：下一阶段（第 3 周）的元素融合与 SCF Tile-and-Fuse 将精准插在第 2 站与第 3 站之间！
+        // 2. 100% 合法化降级至 Linalg（仍在无指针别名负担的 tensor 层）
         pm.addPass(createConvertTGraphToLinalgPass());
 
-        // 第 3 站：One-Shot Bufferization（不可变 tensor -> 内存描述符 memref）+ 自动插 dealloc 防内存泄漏
+        // 3. Tensor 层逐元素融合 + 3D SCF Tile-and-Fuse（必须在 Bufferization 之前！）
+        if (opts.enableTileAndFuse) {
+          LinalgTileAndFusePassOptions tfOpts;
+          tfOpts.fuseElementwise = opts.fuseElementwise;
+          tfOpts.tileSizes = {opts.tileM, opts.tileN};
+          tfOpts.tileK = opts.tileK;
+          pm.addNestedPass<func::FuncOp>(createLinalgTileAndFusePass(tfOpts));
+          pm.addPass(createCanonicalizerPass());
+          pm.addPass(createCSEPass());
+        } else if (opts.fuseElementwise) {
+          LinalgTileAndFusePassOptions tfOpts;
+          tfOpts.fuseElementwise = true;
+          tfOpts.tileSizes = {0, 0};
+          tfOpts.tileK = 0;
+          pm.addNestedPass<func::FuncOp>(createLinalgTileAndFusePass(tfOpts));
+          pm.addPass(createCanonicalizerPass());
+        }
+
+        // 4. One-Shot Bufferization + 循环缓冲外提 + 栈上 L1 暂存块提升 + 自动释放
         bufferization::OneShotBufferizePassOptions bufOpts;
         bufOpts.bufferizeFunctionBoundaries = true;
         pm.addPass(bufferization::createOneShotBufferizePass(bufOpts));
+        pm.addNestedPass<func::FuncOp>(
+            bufferization::createBufferLoopHoistingPass());
+        bufferization::PromoteBuffersToStackPassOptions stackOpts;
+        stackOpts.maxAllocSizeInBytes = 65536;
+        pm.addNestedPass<func::FuncOp>(
+            bufferization::createPromoteBuffersToStackPass(stackOpts));
         bufferization::buildBufferDeallocationPipeline(pm);
 
-        // 第 4 站：Linalg -> SCF 嵌套循环 -> CF 基本块跳转 -> LLVM Dialect 裸指针算术
+        // 5. Linalg -> SCF 循环 -> CF 控制流 -> LLVM Dialect
         pm.addPass(createConvertLinalgToLoopsPass());
         pm.addPass(memref::createExpandStridedMetadataPass());
         pm.addPass(createLowerAffinePass());
