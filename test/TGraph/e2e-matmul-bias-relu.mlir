@@ -6,7 +6,7 @@ func.func @main() {
   %B = arith.constant dense<[[1.0, 0.0, -1.0],
                              [2.0, 1.0,  0.0]]> : tensor<2x3xf32>
   %bias = arith.constant dense<[1.0, -10.0]> : tensor<2xf32>
-  // 故意套一层冗余双重转置，连带检验 OptimizeTGraphPass！
+  // Wrap %A in a double transpose to exercise OptimizeTGraphPass within the e2e pipeline.
   %At1 = tgraph.transpose %A perm = [1, 0] : tensor<2x3xf32> -> tensor<3x2xf32>
   %A_clean = tgraph.transpose %At1 perm = [1, 0] : tensor<3x2xf32> -> tensor<2x3xf32>
   %Bt = tgraph.transpose %B perm = [1, 0] : tensor<2x3xf32> -> tensor<3x2xf32>

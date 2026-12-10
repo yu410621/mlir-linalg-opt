@@ -4,7 +4,7 @@ func.func @hoisted_stack_tile_scratchpad(
     %A: tensor<64x64xf32>,
     %B: tensor<64x64xf32>,
     %bias: tensor<64xf32>) -> tensor<64x64xf32> {
-  // 验证 16x16 累加暂存块已被外提至循环外并提升为单块栈上 memref.alloca，循环内零 memref.alloc！
+  // Verify the 16x16 accumulator tile is hoisted out of the loop nest and promoted to memref.alloca.
   // CHECK: %[[OUT:.*]] = memref.alloc() {{.*}} : memref<64x64xf32>
   // CHECK: %[[TILE:.*]] = memref.alloca() {{.*}} : memref<16x16xf32>
   // CHECK: scf.for
