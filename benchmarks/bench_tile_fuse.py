@@ -27,6 +27,7 @@ CASES = [
     ("6. 3D Tile+Fuse (32^3, i,j,k)", "enable-tile-and-fuse=true fuse-producer=true fuse-elementwise=true tile-m=32 tile-n=32 tile-k=32 interchange-ikj=false"),
     ("7. 3D Tile+Fuse (64^3, i,j,k)", "enable-tile-and-fuse=true fuse-producer=true fuse-elementwise=true tile-m=64 tile-n=64 tile-k=64 interchange-ikj=false"),
     ("8. 3D Tile+Fuse + (i,k,j) (64^3)", "enable-tile-and-fuse=true fuse-producer=true fuse-elementwise=true tile-m=64 tile-n=64 tile-k=64 interchange-ikj=true"),
+    ("9. 3D Tile Only + (i,k,j) (64^3, No Fusion)", "enable-tile-and-fuse=true fuse-producer=false fuse-elementwise=false tile-m=64 tile-n=64 tile-k=64 interchange-ikj=true"),
 ]
 
 

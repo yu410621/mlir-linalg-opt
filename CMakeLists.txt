@@ -31,6 +31,9 @@ add_definitions(${LLVM_DEFINITIONS})
 add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tgraph-opt)
+# MLIRConfig.cmake does not export MLIR_INCLUDE_TESTS, so define it here for
+# out-of-tree builds; otherwise a fresh configure has no check-tgraph target.
+option(MLIR_INCLUDE_TESTS "Generate build targets for the TGraph lit tests." ON)
 if(MLIR_INCLUDE_TESTS)
   add_subdirectory(test)
 endif()
