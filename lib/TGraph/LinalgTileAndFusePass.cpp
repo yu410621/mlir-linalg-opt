@@ -138,9 +138,6 @@ struct LinalgTileAndFusePass
         return;
       }
     }
-    RewritePatternSet cleanupPatterns(ctx);
-    if (failed(applyPatternsGreedily(funcOp, std::move(cleanupPatterns))))
-      signalPassFailure();
   }
 };
 } // namespace
