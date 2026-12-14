@@ -1,155 +1,104 @@
 # mlir-linalg-opt
 
-基于 LLVM/MLIR（C++17）构建的 Out-of-Tree 张量计算图降级、算子融合、三维缓存分块与代码生成实验仓库。
+基于 LLVM/MLIR 官方 `standalone` 示例工程裁剪改造的练习项目。主要围绕常见计算子图 `Y = ReLU(A @ B + Bias)`（测试集也包含带转置的 `A @ B^T`），把自定义高层张量算子降级到 `Linalg`，在 `Tensor` 层做逐元素融合、三维 `SCF` 分块融合与 `(i,j,k) -> (i,k,j)` 循环交换，再经过 `One-Shot Bufferization`、栈上暂存块提升降级到 LLVM IR，由 `mlir-runner` 执行并在本机 CPU 上用 `perf` 分析缓存与向量化行为。
 
-本项目围绕典型深度学习计算子图（通用形式 `Y = ReLU(A @ B + Bias)`，端到端测试同时覆盖含转置子图 `Y = ReLU(A @ B^T + Bias)`），从零搭建独立编译驱动器 `tgraph-opt`：使用 TableGen（ODS）定义高层 `tgraph` 方言与形状校验器（Verifier），在中端依次实现图级转置消冗、基于仿射映射（`AffineMap`）的 `Linalg` 结构化降级、`Tensor` 层逐元素融合、三维 `SCF Tile-and-Fuse` 分块融合及 `(i,j,k) → (i,k,j)` 循环置换，再衔接 `One-Shot Bufferization`、循环缓冲外提与栈上 L1 暂存块提升（`memref.alloca`），最终降级至 LLVM IR 完成 JIT 执行与 Linux `perf` 硬件缓存计数器剖析。
+说明：工程脚手架与初版代码在 AI 辅助下搭建，回归测试的非均匀输入改造、基准重测与 `perf` / 汇编分析均在本机实测核对。
 
----
+## 环境与目录结构
 
-## 1. 实验软硬件环境
+本机环境：
+- CPU：Intel Core i9-14900K（测速与 `perf` 均通过 `taskset -c 0` 固定在单颗 P-Core 上；P-Core L1d 为 48 KiB / 12-way / 64 sets / 64B line，私有 L2 为 2 MiB，共享 L3 为 36 MiB）
+- 编译工具链：LLVM / MLIR 23.1.5（Release + Assertions），Clang 18.1.3，C++17，CMake + Ninja
+- 对照基线：PyTorch 2.11.0 CPU 单线程（Intel oneMKL，`OMP_NUM_THREADS=1`）
 
-| 项目 | 参数规格 |
-| :--- | :--- |
-| **CPU（绑核 P-Core `cpu0`）** | Intel Core i9-14900K（P-Core L1d `48 KiB` [12-way, 64 sets, 64B line]，L2 `2 MiB`，共享 L3 `36 MiB`） |
-| **LLVM / MLIR 基线** | `LLVM / MLIR 23.1.5`（Release + Assertions）· `Clang 18.1.3` · C++17 · CMake + Ninja |
-| **外部工业算子库对照** | `PyTorch 2.11.0` CPU 单线程后端（`Intel oneMKL / oneDNN v3.10.2`，`OMP_NUM_THREADS=1`） |
+核心目录：
+- `include/TGraph/`：方言、4 个算子（`matmul`、`add`、`relu`、`transpose`）及 Pass 选项的 TableGen 定义
+- `lib/TGraph/TGraphOps.cpp`：兼容静态与动态维度（`?`）的形状与 1D 偏置广播校验（Verifier）
+- `lib/TGraph/OptimizeTGraphPass.cpp`：消除恒等转置 `perm=[0,1]` 与连续双重转置（保留多消费者扇出共享节点）
+- `lib/TGraph/ConvertTGraphToLinalg.cpp`：用 `DialectConversion` 将 `tgraph` 算子转为 DPS 风格的 `linalg.matmul` 和 `linalg.generic`（2D + 1D 偏置通过 `(d0, d1) -> (d1)` 仿射映射做行广播）
+- `lib/TGraph/LinalgTileAndFusePass.cpp`：单消费者逐元素融合、`scf::tileConsumerAndFuseProducersUsingSCF` 空间分块融合、`K` 维归约切分，以及 `generalizeNamedOp` + `interchangeGenericOp` 循环顺序调整
+- `lib/TGraph/Pipelines.cpp`：注册 `--tgraph-to-llvm` 管线（串联 `One-Shot Bufferization`、`BufferLoopHoisting`、`PromoteBuffersToStack` 到 LLVM Dialect 降级）
+- `test/TGraph/`：10 个 `llvm-lit + FileCheck` 用例（含 `-verify-diagnostics` 负例、多扇出安全、栈分配检查及 `35x50 @ 50x45` 非整除边界的多点数值校验）
+- `benchmarks/`：单核耗时消融脚本（含全配置对 NumPy 的逐元素校验）与 AOT `perf stat` 采样脚本
 
----
-
-## 2. 目录结构与快速复现
-
-```text
-mlir-linalg-opt/
-├── CMakeLists.txt
-├── include/TGraph/
-│   ├── TGraphDialect.{td,h}       # tgraph 方言声明
-│   ├── TGraphOps.{td,h}           # ODS 定义 4 个核心算子 (matmul / add / relu / transpose)
-│   └── TGraphPasses.{td,h}        # Pass 与消融参数选项 TableGen 声明
-├── lib/TGraph/
-│   ├── TGraphDialect.cpp          # 方言初始化注册
-│   ├── TGraphOps.cpp              # 静态/动态维度兼容的形状与广播规则 Verifier
-│   ├── OptimizeTGraphPass.cpp     # 图级代数优化：恒等转置折叠、双重转置对合消除（含多路扇出安全）
-│   ├── ConvertTGraphToLinalg.cpp  # DialectConversion：降级至 DPS 风格 linalg.matmul / linalg.generic
-│   ├── LinalgTileAndFusePass.cpp  # Tensor 层逐元素融合 + 三维 Tile-and-Fuse + (i,j,k)->(i,k,j) 循环置换
-│   └── Pipelines.cpp              # 可参数化配置的端到端 --tgraph-to-llvm 编译管线
-├── tgraph-opt/
-│   └── tgraph-opt.cpp             # 模块化编译驱动器入口（挂载 TilingInterface 外部模型）
-├── test/TGraph/                   # 10 项 llvm-lit + FileCheck 自动化回归与 JIT 真值测试
-└── benchmarks/
-    ├── bench_tile_fuse.py         # P-Core 绑核延时消融测试（含 Intel MKL 单线程对照）
-    └── profile_perf_cache.py      # AOT 编译原生二进制并采集 perf stat L1d/IPC/dTLB 硬件计数器
-```
+## 编译与运行
 
 ```bash
-# 1. 编译并运行全部 10 项 lit + FileCheck 回归测试
+# 运行 10 项 lit + FileCheck 回归测试
 ninja -C build check-tgraph
 
-# 2. 绑核 P-Core (cpu0) 运行消融基准测试与 Intel MKL 单线程对照
+# 固定在 cpu0 (P-Core) 先做全配置 NumPy 逐元素校验，再跑 512 / 1024 消融测速
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 0 ~/work/venv-ai/bin/python3 benchmarks/bench_tile_fuse.py
 
-# 3. 采集 AOT 机器码的 Linux perf 硬件缓存计数器（需 kernel.perf_event_paranoid <= 0）
+# AOT 编译为原生可执行文件并采集 perf 硬件计数器（需 kernel.perf_event_paranoid <= 0）
 ~/work/venv-ai/bin/python3 benchmarks/profile_perf_cache.py
 ```
 
----
+## 实验数据与原因分析
 
-## 3. 端到端编译管线架构（`--tgraph-to-llvm`）
+为避免常量矩阵被编译器做跨过程常量折叠或掩盖下标偏移错误，测试函数 `@kernel` 均标记 `noinline`，并在运行时按行列坐标动态生成非均匀输入矩阵。`bench_tile_fuse.py` 启动时先在非对齐尺寸 `35x50 @ 50x45` 上将全部 8 组编译配置的输出与 NumPy 参考结果逐元素比对（`max_abs_err = 9.16e-05`），再在 P-Core `cpu0` 上重复 5 轮计时。
 
-```text
-TGraph Tensor IR  (tgraph.transpose / matmul / add / relu)
-   │
-   ▼  [1] OptimizeTGraphPass (OpRewritePattern + Pure DCE)
-消除恒等转置 perm=[0,1] 与对合双重转置 transpose(transpose(x)) -> x（保留多消费者共享节点）
-   │
-   ▼  [2] ConvertTGraphToLinalgPass (DialectConversion, TGraph 100% 清零)
-转为 DPS 风格 Linalg on Tensors；2D+1D Bias 采用仿射映射 (d0, d1) -> (d1) 零拷贝行广播
-   │
-   ▼  [3] LinalgTileAndFusePass (严格置于 Bufferization 之前的纯值语义 Tensor 层)
-单消费者 Add+ReLU 合并 ──▶ [tileM, tileN] 切分消费者并融合 MatMul/Fill ──▶ [0,0,tileK] 归约切分 ──▶ (i,k,j) 置换
-   │
-   ▼  [4] One-Shot Bufferization + BufferLoopHoisting + PromoteBuffersToStack + Deallocation
-tensor 原地转换为 memref；分块累加块外提至循环外并提升为单块 64B 对齐栈内存 memref.alloca（L1d 驻留）
-   │
-   ▼  [5] Linalg-to-Loops ──▶ ExpandStridedMetadata ──▶ SCF-to-CF ──▶ LLVM Dialect ──▶ mlir-runner (--O3)
-```
+### 1. 单核耗时消融（512x512 与 1024x1024 FP32）
 
----
+`512x512`：
 
-## 4. P-Core 绑核消融实验与 `perf stat` 硬件微架构归因
-
-所有延时测试均通过 `taskset -c 0` 绑定于同一颗 P-Core，使用 `@rtclock()` 在 JIT 机器码内计时并重复采样取 `均值 ± 标准差`；计算子图为无转置标准形 `Y = ReLU(A @ B + Bias)`。
-
-### 4.1 `512x512` 与 `1024x1024` FP32 消融结果（对标朴素基线、循环交换强基线与 Intel MKL 单核）
-
-#### `512x512` FP32
-| Configuration | Latency (mean±std) | Throughput | vs Naive(ijk) | vs Untiled(ikj) | %MKL-1T |
+| Configuration | Latency (mean±std) | Throughput | vs Naive(ijk) | vs Untiled(ikj) | %MKL-Fused |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 1. Naive `(i,j,k)` Unfused Untiled | 59.44 ± 0.80 ms | 4.52 GF/s | 1.00x | - | 3.7% |
-| 2. Loop Interchange Only `(i,k,j)` Unfused | 4.02 ± 0.01 ms | 66.92 GF/s | 14.79x | 1.00x | 54.1% |
-| 3. 2D Tile+Fuse (`32x32, K=0, i,j,k`) | 56.62 ± 0.07 ms | 4.75 GF/s | 1.05x | 0.07x | 3.8% |
-| 4. 3D Tile Only (`16^3, i,j,k`, No Fusion) | 4.72 ± 0.06 ms | 57.00 GF/s | 12.60x | 0.85x | 46.1% |
-| **5. 3D Tile+Fuse (`16^3, i,j,k`)** | **3.78 ± 0.01 ms** | **71.06 GF/s** | **15.71x** | **1.06x** | **57.4%** |
-| 6. 3D Tile+Fuse (`32^3, i,j,k`) | 4.39 ± 0.03 ms | 61.26 GF/s | 13.54x | 0.92x | 49.5% |
-| 7. 3D Tile+Fuse (`64^3, i,j,k`) | 53.84 ± 0.11 ms | 5.00 GF/s | 1.10x | 0.07x | 4.0% |
-| 8. 3D Tile+Fuse + `(i,k,j)` (`64^3`) | 5.52 ± 0.01 ms | 48.76 GF/s | 10.78x | 0.73x | 39.4% |
-| **Ref: PyTorch CPU (1-Thread Intel MKL)** | **2.17 ± 0.01 ms** | **123.75 GF/s** | **27.35x** | **1.85x** | **100.0%** |
+| 1. Naive (i,j,k) Unfused Untiled | 61.67 ± 1.11 ms | 4.36 GF/s | 1.00x | - | 3.7% |
+| 2. Loop Interchange Only (i,k,j) Unfused | 4.39 ± 0.22 ms | 61.27 GF/s | 14.05x | 1.00x | 51.5% |
+| 3. 2D Tile+Fuse (32x32, K=0, i,j,k) | 62.62 ± 8.79 ms | 4.30 GF/s | 0.98x | 0.07x | 3.6% |
+| 4. 3D Tile Only (16^3, i,j,k, No Fusion) | 5.21 ± 0.04 ms | 51.66 GF/s | 11.85x | 0.84x | 43.4% |
+| 5. 3D Tile+Fuse (16^3, i,j,k) | 4.03 ± 0.06 ms | 66.66 GF/s | 15.29x | 1.09x | 56.0% |
+| 6. 3D Tile+Fuse (32^3, i,j,k) | 4.55 ± 0.04 ms | 59.06 GF/s | 13.54x | 0.96x | 49.6% |
+| 7. 3D Tile+Fuse (64^3, i,j,k) | 55.30 ± 0.18 ms | 4.86 GF/s | 1.12x | 0.08x | 4.1% |
+| 8. 3D Tile+Fuse + (i,k,j) (64^3) | 5.69 ± 0.05 ms | 47.25 GF/s | 10.83x | 0.77x | 39.7% |
+| Ref: PyTorch MatMul+Bias+ReLU (1T MKL) | 2.26 ± 0.00 ms | 118.97 GF/s | 27.28x | 1.94x | 100.0% |
+| Ref: PyTorch Pure MatMul (1T MKL sgemm) | 1.72 ± 0.01 ms | 156.34 GF/s | 35.92x | 2.56x | 131.4% |
 
-#### `1024x1024` FP32
-| Configuration | Latency (mean±std) | Throughput | vs Naive(ijk) | vs Untiled(ikj) | %MKL-1T |
+`1024x1024`：
+
+| Configuration | Latency (mean±std) | Throughput | vs Naive(ijk) | vs Untiled(ikj) | %MKL-Fused |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 1. Naive `(i,j,k)` Unfused Untiled | 3014.36 ± 5.96 ms | 0.71 GF/s | 1.00x | - | 0.5% |
-| 2. Loop Interchange Only `(i,k,j)` Unfused | 86.51 ± 0.22 ms | 24.85 GF/s | 34.84x | 1.00x | 17.0% |
-| 3. 2D Tile+Fuse (`32x32, K=0, i,j,k`) | 3171.19 ± 32.08 ms | 0.68 GF/s | 0.95x | 0.03x | 0.5% |
-| 4. 3D Tile Only (`16^3, i,j,k`, No Fusion) | 54.58 ± 1.20 ms | 39.39 GF/s | 55.23x | 1.59x | 27.0% |
-| 5. 3D Tile+Fuse (`16^3, i,j,k`) | 46.57 ± 0.20 ms | 46.16 GF/s | 64.73x | 1.86x | 31.7% |
-| 6. 3D Tile+Fuse (`32^3, i,j,k`) | 50.96 ± 0.21 ms | 42.18 GF/s | 59.15x | 1.70x | 28.9% |
-| 7. 3D Tile+Fuse (`64^3, i,j,k`) | 401.16 ± 1.22 ms | 5.36 GF/s | 7.51x | 0.22x | 3.7% |
-| **8. 3D Tile+Fuse + `(i,k,j)` (`64^3`)** | **26.29 ± 0.05 ms** | **81.76 GF/s** | **114.65x** | **3.29x** | **56.1%** |
-| **Ref: PyTorch CPU (1-Thread Intel MKL)** | **14.74 ± 0.07 ms** | **145.84 GF/s** | **204.51x** | **5.87x** | **100.0%** |
+| 1. Naive (i,j,k) Unfused Untiled | 3108.62 ± 23.20 ms | 0.69 GF/s | 1.00x | - | 0.5% |
+| 2. Loop Interchange Only (i,k,j) Unfused | 89.81 ± 0.33 ms | 23.94 GF/s | 34.62x | 1.00x | 18.4% |
+| 3. 2D Tile+Fuse (32x32, K=0, i,j,k) | 3588.05 ± 46.38 ms | 0.60 GF/s | 0.87x | 0.03x | 0.5% |
+| 4. 3D Tile Only (16^3, i,j,k, No Fusion) | 58.97 ± 0.41 ms | 36.45 GF/s | 52.71x | 1.52x | 28.0% |
+| 5. 3D Tile+Fuse (16^3, i,j,k) | 49.45 ± 0.32 ms | 43.47 GF/s | 62.86x | 1.82x | 33.4% |
+| 6. 3D Tile+Fuse (32^3, i,j,k) | 54.22 ± 0.50 ms | 39.65 GF/s | 57.34x | 1.66x | 30.5% |
+| 7. 3D Tile+Fuse (64^3, i,j,k) | 414.47 ± 1.07 ms | 5.19 GF/s | 7.50x | 0.22x | 4.0% |
+| 8. 3D Tile+Fuse + (i,k,j) (64^3) | 31.50 ± 0.12 ms | 68.24 GF/s | 98.69x | 2.85x | 52.4% |
+| Ref: PyTorch MatMul+Bias+ReLU (1T MKL) | 16.52 ± 0.09 ms | 130.15 GF/s | 188.21x | 5.44x | 100.0% |
+| Ref: PyTorch Pure MatMul (1T MKL sgemm) | 13.65 ± 0.07 ms | 157.35 GF/s | 227.77x | 6.58x | 120.9% |
 
----
-
-### 4.2 Linux `perf stat` 硬件计数器实证（AOT `-O3 -march=native`，单次 `1024x1024` 均值）
-
-将 `--tgraph-to-llvm` 产物经 `mlir-translate | clang -O3 -march=native` AOT 编译为独立原生可执行文件（彻底剥离 JIT 编译期噪声），在 P-Core `cpu0` 采集硬件 PMU 计数：
+### 2. `perf stat` 硬件计数器结果（1024x1024，AOT `clang -O3 -march=native` 单次均值）
 
 | Configuration | Instructions | IPC | L1d Loads | L1d Misses (Rate) | dTLB Misses |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 1. Naive `(i,j,k)` Unfused | 5424.9 M | 0.33 | 2160.3 M | 1025.00 M (47.45%) | 0.009 M |
-| 2. Untiled `(i,k,j)` Unfused | 468.5 M | 0.99 | 270.2 M | 32.14 M (11.90%) | 0.001 M |
-| 3. 3D Tile+Fuse (`16^3, i,j,k`) | 644.2 M | 2.42 | 359.2 M | 27.68 M (7.71%) | 0.002 M |
-| 4. 3D Tile+Fuse (`32^3, i,j,k`) | 645.6 M | 2.30 | 299.8 M | 86.26 M (28.77%) | 0.002 M |
-| 5. 3D Tile+Fuse (`64^3, i,j,k`) | 3919.3 M | 1.81 | 2166.0 M | 1025.80 M (47.36%) | 0.008 M |
-| 6. 3D Tile Only (`64^3, i,k,j`, No Fusion) | 729.7 M | 2.63 | 359.9 M | 21.54 M (5.98%) | 0.004 M |
-| **7. 3D Tile+Fuse (`64^3, i,k,j`)** | **361.0 M** | **2.51** | **153.6 M** | **51.13 M (33.29%)** | **0.002 M** |
+| 1. Naive (i,j,k) Unfused | 5549.2 M | 0.33 | 2190.2 M | 1026.66 M (46.88%) | 0.061 M |
+| 2. Untiled (i,k,j) Unfused | 473.8 M | 0.98 | 271.6 M | 31.04 M (11.43%) | 0.004 M |
+| 3. 3D Tile+Fuse (16^3, i,j,k) | 649.7 M | 2.43 | 360.3 M | 27.90 M (7.74%) | 0.005 M |
+| 4. 3D Tile+Fuse (32^3, i,j,k) | 649.7 M | 2.20 | 300.6 M | 86.49 M (28.77%) | 0.005 M |
+| 5. 3D Tile+Fuse (64^3, i,j,k) | 3938.3 M | 1.76 | 2170.2 M | 1027.01 M (47.32%) | 0.038 M |
+| 6. 3D Tile Only (64^3, i,k,j) | 733.7 M | 2.54 | 360.7 M | 25.94 M (7.19%) | 0.006 M |
+| 7. 3D Tile+Fuse (64^3, i,k,j) | 364.3 M | 2.45 | 154.1 M | 52.45 M (34.03%) | 0.004 M |
 
-### 4.3 核心微架构与编译机理结论（基于 `perf`、`-Rpass` 与汇编实证）
+### 3. 对实验现象的几点分析
 
-1. **剥离 `(i,k,j)` 强基线后的分块收益**：
-   * 仅将朴素 `(i,j,k)` 置换为连续访存 `(i,k,j)`（未分块），即可在 `1024x1024` 上激活 8 路 AVX2 向量化，指令数从 `5424.9 M` 降至 `468.5 M`，吞吐从 `0.71 GF/s` 升至 `24.85 GF/s`。
-   * 但 `1024x1024` 三矩阵工作集（`12 MB`）超出单核 `2 MiB` L2 Cache，未分块 `(i,k,j)` 的 IPC 受限于 `0.99`；进一步叠加三维分块与栈暂存块融合（`64^3, i,k,j`）后，**相对未分块 `(i,k,j)` 强基线继续提速 `3.29x` 达 `81.76 GF/s`（Intel MKL 单核性能的 `56.1%`）**。
-2. **融合与栈暂存块（Stack Scratchpad）的联合收益分析**：
-   * 在 `64^3 (i,k,j)` 的 `perf` 对比（Row 6 vs Row 7）中，总指令数从 `729.7 M` 降至 `361.0 M`、L1d 加载从 `359.9 M` 降至 `153.6 M`。由于 $O(N^2)$ 逐元素尾声仅占千万级指令，结合 `-Rpass=loop-vectorize` 诊断（向量交织度从 `interleave=2` 升至 `interleave=4`）可推断：该联合收益主要源于生产者-消费者融合促成了独立、连续、静态形状且 64B 对齐的 `memref<64x64xf32>` 栈暂存块分配（等效于对累加块 `C` 做局部 Packing，改善了后端向量化代码形态），同时省去了尾声阶段的主存往返（在 `16^3 i,j,k` 下融合组合带来 `+17.2%` [1024] 与 `+24.7%` [512] 的耗时缩减）。
-3. **无混杂填充对照实验与 `-Rpass` 实证 `(i,j,k)` 的性能退化**：
-   * **4096B 步长 L1d 12 路组冲突（`N=1088` 无边界混杂验证）**：P-Core 的 `48 KiB` L1d 为 `12-way × 64 sets × 64B`（单路跨度 `4096 B`）。`N=1024` 时 `B` 行距正好 `4096 B`，同列元素落入同一 Cache Set（`16^3` 产生 `27.68 M` 次 Miss；`32^3` 在相同指令数 `~645 M` / `300.2 M` Loads 下激增至 `86.26 M` 次 Miss，`41.00 GF/s`）。选用同时整除 `16/32/64`（无 `affine.min` 边界块混杂）的 **`N=1088`（行距 `4352 B` 错开组索引）**做对照：`32^3` 保持完全相同的向量化形态（`775.8 M` 指令 / `360.0 M` Loads），而 **L1d Miss 从 `85.35 M (28.43%)` 骤降 34.7 倍至 `2.46 M (0.68%)`，吞吐跃升至 `65.51 GF/s`**（`16^3` 与 `64^3` 的绝对 L1d Miss 亦分别降至 `5.62 M` 与 `2.60 M`），严格坐实了组冲突机理。
-   * **向量化失败实证（`-Rpass-missed=loop-vectorize`）**：`32^3 (i,j,k)` 因内层 `k=32` 完全展开使 `j` 暴露为最内层循环而完成 8 路向量化；升至 `64^3 (i,j,k)` 时，`k=64` 未被完全展开导致 `LoopVectorize` 报 `loop not vectorized` 回退为标量代码（指令数增至 `3919.3 M`）。切换为 `(i,k,j)` 后最内层变为连续 `j` 维，恢复满幅向量化并达 `81.76 GF/s`（此时 `51.13 M` 绝对 L1d Miss 来自 `B` 分块组冲突并由 L2 承接，保持 `IPC = 2.51`）。
-4. **与 Intel MKL 单核天花板（`145.84 GF/s`）的剩余差距分析**：
-   * **寄存器级累加微内核与 B Packing 缺失（主因）**：当前 `(i,k,j)` 内层每次 `k` 迭代仍需对 L1 栈暂存块执行 `C` 的向量 `Load + Store`（受限于 L1 访存端口与每 MAC 约 2.7 条指令开销），尚未引入 BLAS 级 `6×16` 寄存器驻留微内核（将 `C` 保活于 `ymm` 寄存器直至 `K` 循环结束仅写回一次）及 `B` 子块连续 Packing；
-   * **浮点融合乘加契约（前提条件）**：MLIR 默认 `arith.mulf + arith.addf` 未附带 `fastmath<contract>`，后端遵循严格 IEEE-754 生成 `vmulps + vaddps`；未来只有在引入寄存器驻留微内核消除 `C` 的内层 Load/Store 后，开启 FMA 契约（`vfmadd231ps`）才能充分兑现算术端口峰值。
+1. 循环交换 `(i,k,j)` 与缓存分块各自的贡献：
+   朴素 `(i,j,k)` 最内层循环变 `k`，访问 `B[k][j]` 时每步跨一整行（`1024 * 4 = 4096` 字节），每条 64B 缓存行只用上 1 个 `float`，也无法对连续内存做 AVX2 向量化，所以 `1024x1024` 只有 0.69 GF/s。仅把循环顺序换成 `(i,k,j)` 让 `j` 在最内层连续访问 `B[k][j]` 和 `C[i][j]`（不加分块），就能激活 8 路 AVX2 向量化提到 23.94 GF/s（512 下因为三张矩阵共 3 MB 基本能放进 L2/L3，光做 `i,k,j` 就达到 61.27 GF/s）。但 `1024x1024` 三张矩阵共 12 MB，超过大核 2 MiB 的私有 L2，`IPC` 卡在 0.98；叠加 `64^3` 分块融合把单块工作集收进 L1/L2 后，进一步提升 2.85 倍到 68.24 GF/s（约为单线程 MKL 带尾声版本的 52.4%）。只切空间维不切 `K` 维（配置 3，`K=0`）时，内层仍要扫完长 1024 的整列，耗时与未分块接近。
 
----
+2. `(i,j,k)` 顺序下 `32^3` 的 L1d 组冲突与 `64^3` 向量化回退：
+   i9-14900K 大核的 48 KiB L1d 是 12 路组相联（64 个 set × 64B line，每路跨度恰好为 `64 * 64 = 4096` 字节）。当 `N=1024` 时，`B` 每行正好 4096 字节，同一列不同行的元素地址低 12 位相同，全部落进同一个只有 12 路槽位的 cache set，导致 `32^3 (i,j,k)` 的 L1d miss 升到 86.49 M（28.77%）；单独把列宽改成同样能被 16/32/64 整除的 `N=1088`（行距 4352 字节，错开组号）做对照时，在相同向量化指令形态下 `32^3` 的 L1d miss 会降到约 2.5 M。
+   另外，`16^3` 和 `32^3` 在 `(i,j,k)` 下仍能跑出 39–43 GF/s，是因为内层 `k=16/32` 循环较短，被 LLVM `-O3` 完全展开，使第二层的连续 `j` 循环暴露到了最内层完成向量化；升到 `64^3 (i,j,k)` 时，`k=64` 超过默认完全展开阈值未被展开（Clang `-Rpass-missed=loop-vectorize` 提示内层未向量化），退回标量指令（3938.3 M 条），性能跌回 5.19 GF/s。切到 `(i,k,j)` 后 `j` 固定在最内层，不再依赖编译器展开内层 `k`。
 
-## 5. 自动化回归测试矩阵（`test/TGraph/`，10 项全绿）
+3. `64^3 (i,k,j)` 下分块不融合与分块融合的差异（`perf` 表第 6、7 行）：
+   从第 6 行（733.7 M 指令）到第 7 行（364.3 M 指令）减少的约 3.7 亿条指令，单靠省掉 $O(N^2)$ 的 `Bias + ReLU` 尾声解释不了。结合生成的 IR 和 `-Rpass=loop-vectorize` 日志可以看到：未融合时 `MatMul` 直接在外层 `1024x1024` 大输出矩阵的跨步子视图（`memref.subview`，行距 4096B）上累加，LLVM 只采用了 `interleave=2`；融合后中间累加结果经过 `BufferLoopHoisting` 和 `PromoteBuffersToStack` 变成循环外一块独立、连续、静态 `64x64` 且 64B 对齐的栈缓冲（`memref.alloca`），相当于对累加块 `C` 做了局部连续打包，使 LLVM 向量交织度提高到 `interleave=4`，同时省去了尾声阶段的主存往返。
 
-| 测试用例 | 覆盖检验点 |
-| :--- | :--- |
-| `ops-roundtrip.mlir` | 4 个 `tgraph` 算子的自定义汇编格式解析与打印往返一致性 |
-| `ops-invalid.mlir` | `-verify-diagnostics` 反向测试：校验 `K` 维失配、1D Bias 长度失配与转置形状失配拦截 |
-| `optimize-transpose.mlir` | 双重转置对合消除、恒等转置消除及**多消费者扇出节点安全保留** |
-| `lower-to-linalg.mlir` | `TGraph` 100% 合法化清零校验及 `(d0, d1) -> (d1)` 行广播 `AffineMap` 生成验证 |
-| `fuse-elementwise.mlir` | `Bias Add` 与 `ReLU` 合并为单 `linalg.generic` 计算体校验 |
-| `tile-and-fuse.mlir` | 三层 `scf.for` 空间维融合 + `K` 维归约切分结构校验 |
-| `interchange-ikj.mlir` | `linalg.matmul` 泛化与 `{0, 2, 1}`（`i,j,k → i,k,j`）连续访存映射变换校验 |
-| `buffer-stack-scratchpad.mlir` | 分块暂存块外提至循环外并提升为 `memref.alloca`（循环内零 `memref.alloc`）校验 |
-| `e2e-matmul-bias-relu.mlir` | 非方阵含冗余转置子图的 `--tgraph-to-llvm` + `mlir-runner` 端到端真值验证 |
-| `e2e-unaligned-tile-and-fuse.mlir` | 非分块整数倍维度（`35x50 @ 50x45`, `tile=16`）残余边界块（`affine.min`）端到端数值验证 |
+4. 距离单线程 Intel MKL（带尾声 130.15 GF/s、纯 `sgemm` 157.35 GF/s）还差在哪里：
+   检查反汇编主要有两处差距：一是当前 `(i,k,j)` 最内层每次 `k` 迭代仍要对栈上 `64x64` 暂存块做一次 `C` 的向量读和向量写（且 `B` 分块仍带着 4096B 原始行距，导致第 7 行仍有 52.45 M 次 L1d miss 由 L2 兜底），尚未实现 BLAS 常见的寄存器驻留微内核（例如用 12 个 `ymm` 寄存器一直持有 `6x16` 的 `C` 子块直到 `K` 循环结束才写回一次）和 `B` 块连续 Packing；二是 MLIR 默认生成的 `arith.mulf + arith.addf` 没有附带 `fastmath<contract>`，后端严格按 IEEE-754 生成了分开的 `vmulps + vaddps`，没有合并成单条 `vfmadd` 指令。
+
+## 目前已知的局限
+
+1. 向量化方式：目前走的是 `Linalg -> SCF Loops -> LLVM`，依赖 LLVM 后端 `LoopVectorize` 自动向量化。如果面向没有通用自动向量化兜底的 AI 加速卡/NPU 后端，需要在 MLIR `Linalg` 层显式做向量化降到 `Vector` 方言（或结合 `Transform` 方言组织调度），再映射到硬件向量/矩阵单元。
+2. 根消费者的匹配范围：`LinalgTileAndFusePass` 目前按遍历顺序选取函数内最后一个非 `Fill` 的 `LinalgOp` 作为切分起点，只对单条算子链有效；如果同一个函数内存在多条互不相连的算子链，需要改为收集所有无下游 `Linalg` 用户的末端节点逐一分块融合。
+3. 转置处理：冗余转置消除目前写成了单独的 `OptimizeTGraphPass`（按 MLIR 惯例也可直接挂在 `TransposeOp` 的 `hasCanonicalizer` 上）；此外，消冗后保留下来的单次转置（如 `A @ B^T`）目前仍会降级成一个独立的 $O(N^2)$ 搬运 `linalg.generic`，尚未直接折叠进 `matmul` 的 `indexing_map`。
