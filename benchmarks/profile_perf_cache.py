@@ -1,10 +1,12 @@
+import argparse
 import os
 import subprocess
 import tempfile
 from tabulate import tabulate
 
-LLVM_BUILD = os.path.expanduser("~/work/llvm-project/build")
-TGRAPH_OPT = os.path.abspath("build/bin/tgraph-opt")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LLVM_BUILD = os.environ.get("LLVM_BUILD_DIR", os.path.expanduser("~/work/llvm-project/build"))
+TGRAPH_OPT = os.path.join(REPO_ROOT, "build/bin/tgraph-opt")
 MLIR_TRANSLATE = os.path.join(LLVM_BUILD, "bin/mlir-translate")
 CLANG = os.path.join(LLVM_BUILD, "bin/clang")
 
@@ -102,7 +104,13 @@ def profile_case(N: int, iters: int, pipeline_arg: str, bin_path: str):
 
 
 def main():
-    N = 1024
+    parser = argparse.ArgumentParser(description="AOT-compile each pipeline config and sample PMU counters with perf stat.")
+    parser.add_argument("--n", type=int, default=1024,
+                        help="square matrix size (default 1024; use 1088 as the L1d set-conflict control, row stride 4352 B)")
+    args = parser.parse_args()
+    N = args.n
+    if N % 64 != 0:
+        parser.error("--n must be a multiple of 64 so that 16/32/64 tiles divide it evenly")
     cases = [
         ("1. Naive (i,j,k) Unfused", 2, "enable-tile-and-fuse=false fuse-elementwise=false interchange-ikj=false"),
         ("2. Untiled (i,k,j) Unfused", 10, "enable-tile-and-fuse=false fuse-elementwise=false interchange-ikj=true"),
@@ -120,7 +128,7 @@ def main():
             l1_ld, l1_ms = s["cpu_core/L1-dcache-loads/"], s["cpu_core/L1-dcache-load-misses/"]
             tlb_ms = s["cpu_core/dTLB-load-misses/"]
             rows.append([label, f"{ins / 1e6:.1f} M", f"{ins / cyc:.2f}", f"{l1_ld / 1e6:.1f} M", f"{l1_ms / 1e6:.2f} M ({l1_ms / l1_ld * 100:.2f}%)", f"{tlb_ms / 1e6:.3f} M"])
-    print("\n=== Hardware PMU Profile (perf stat on P-Core cpu0, AOT -O3 -march=native, Per 1024x1024 Run) ===")
+    print(f"\n=== Hardware PMU Profile (perf stat on P-Core cpu0, AOT -O3 -march=native, Per {N}x{N} Run) ===")
     print(tabulate(rows, headers=["Configuration", "Instructions", "IPC", "L1d Loads", "L1d Misses (Rate)", "dTLB Misses"], tablefmt="github"))
 
 

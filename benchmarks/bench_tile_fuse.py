@@ -9,8 +9,9 @@ from tabulate import tabulate
 
 torch.set_num_threads(1)
 
-LLVM_BUILD = os.path.expanduser("~/work/llvm-project/build")
-TGRAPH_OPT = os.path.abspath("build/bin/tgraph-opt")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LLVM_BUILD = os.environ.get("LLVM_BUILD_DIR", os.path.expanduser("~/work/llvm-project/build"))
+TGRAPH_OPT = os.path.join(REPO_ROOT, "build/bin/tgraph-opt")
 MLIR_RUNNER = os.path.join(LLVM_BUILD, "bin/mlir-runner")
 SHLIBS = ",".join([
     os.path.join(LLVM_BUILD, "lib/libmlir_c_runner_utils.so"),
