@@ -2,30 +2,80 @@ import os
 import subprocess
 import tempfile
 from tabulate import tabulate
+
 LLVM_BUILD = os.path.expanduser("~/work/llvm-project/build")
 TGRAPH_OPT = os.path.abspath("build/bin/tgraph-opt")
 MLIR_TRANSLATE = os.path.join(LLVM_BUILD, "bin/mlir-translate")
 CLANG = os.path.join(LLVM_BUILD, "bin/clang")
+
+
 def make_aot_mlir(N: int, iters: int) -> str:
     return f"""
-func.func @kernel(%A: tensor<{N}x{N}xf32>, %B: tensor<{N}x{N}xf32>, %bias: tensor<{N}xf32>) -> tensor<{N}x{N}xf32> {{
+#map2d = affine_map<(d0, d1) -> (d0, d1)>
+#map1d = affine_map<(d0) -> (d0)>
+func.func @kernel(%A: tensor<{N}x{N}xf32>, %B: tensor<{N}x{N}xf32>, %bias: tensor<{N}xf32>) -> tensor<{N}x{N}xf32> attributes {{passthrough = ["noinline"]}} {{
   %mm = tgraph.matmul %A, %B : (tensor<{N}x{N}xf32>, tensor<{N}x{N}xf32>) -> tensor<{N}x{N}xf32>
   %add = tgraph.add %mm, %bias : (tensor<{N}x{N}xf32>, tensor<{N}xf32>) -> tensor<{N}x{N}xf32>
   %out = tgraph.relu %add : tensor<{N}x{N}xf32>
   return %out : tensor<{N}x{N}xf32>
 }}
 func.func @main() -> i32 {{
-  %A = arith.constant dense<1.0> : tensor<{N}x{N}xf32>
-  %B = arith.constant dense<0.01> : tensor<{N}x{N}xf32>
-  %bias = arith.constant dense<-0.5> : tensor<{N}xf32>
+  %eA = tensor.empty() : tensor<{N}x{N}xf32>
+  %A = linalg.generic {{indexing_maps = [#map2d], iterator_types = ["parallel", "parallel"]}} outs(%eA : tensor<{N}x{N}xf32>) {{
+  ^bb0(%out: f32):
+    %i = linalg.index 0 : index
+    %k = linalg.index 1 : index
+    %c17 = arith.constant 17 : index
+    %s = arith.constant 0.05 : f32
+    %sum = arith.addi %i, %k : index
+    %rem = arith.remui %sum, %c17 : index
+    %vi = arith.index_cast %rem : index to i32
+    %vf = arith.sitofp %vi : i32 to f32
+    %val = arith.mulf %vf, %s : f32
+    linalg.yield %val : f32
+  }} -> tensor<{N}x{N}xf32>
+
+  %eB = tensor.empty() : tensor<{N}x{N}xf32>
+  %B = linalg.generic {{indexing_maps = [#map2d], iterator_types = ["parallel", "parallel"]}} outs(%eB : tensor<{N}x{N}xf32>) {{
+  ^bb0(%out: f32):
+    %k = linalg.index 0 : index
+    %j = linalg.index 1 : index
+    %c13 = arith.constant 13 : index
+    %c6 = arith.constant 6 : index
+    %s = arith.constant 0.02 : f32
+    %sum = arith.addi %k, %j : index
+    %rem = arith.remui %sum, %c13 : index
+    %diff = arith.subi %rem, %c6 : index
+    %vi = arith.index_cast %diff : index to i32
+    %vf = arith.sitofp %vi : i32 to f32
+    %val = arith.mulf %vf, %s : f32
+    linalg.yield %val : f32
+  }} -> tensor<{N}x{N}xf32>
+
+  %eBias = tensor.empty() : tensor<{N}xf32>
+  %bias = linalg.generic {{indexing_maps = [#map1d], iterator_types = ["parallel"]}} outs(%eBias : tensor<{N}xf32>) {{
+  ^bb0(%out: f32):
+    %j = linalg.index 0 : index
+    %c7 = arith.constant 7 : index
+    %s = arith.constant 0.05 : f32
+    %rem = arith.remui %j, %c7 : index
+    %vi = arith.index_cast %rem : index to i32
+    %vf = arith.sitofp %vi : i32 to f32
+    %val = arith.mulf %vf, %s : f32
+    linalg.yield %val : f32
+  }} -> tensor<{N}xf32>
+
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
+  %cn = arith.constant {N - 1} : index
   %ci = arith.constant {iters} : index
   %z = arith.constant 0.0 : f32
   %sink = scf.for %i = %c0 to %ci step %c1 iter_args(%acc = %z) -> (f32) {{
     %y = func.call @kernel(%A, %B, %bias) : (tensor<{N}x{N}xf32>, tensor<{N}x{N}xf32>, tensor<{N}xf32>) -> tensor<{N}x{N}xf32>
-    %e = tensor.extract %y[%c0, %c0] : tensor<{N}x{N}xf32>
-    %next = arith.addf %acc, %e : f32
+    %e0 = tensor.extract %y[%c0, %c0] : tensor<{N}x{N}xf32>
+    %e1 = tensor.extract %y[%cn, %cn] : tensor<{N}x{N}xf32>
+    %es = arith.addf %e0, %e1 : f32
+    %next = arith.addf %acc, %es : f32
     scf.yield %next : f32
   }}
   %bad = arith.constant -999999.0 : f32
@@ -34,6 +84,8 @@ func.func @main() -> i32 {{
   return %rc : i32
 }}
 """
+
+
 def profile_case(N: int, iters: int, pipeline_arg: str, bin_path: str):
     src = make_aot_mlir(N, iters)
     p1 = subprocess.run([TGRAPH_OPT, f"--tgraph-to-llvm={pipeline_arg}"], input=src, text=True, capture_output=True, check=True)
@@ -47,6 +99,8 @@ def profile_case(N: int, iters: int, pipeline_arg: str, bin_path: str):
         if len(parts) >= 3 and parts[0].strip().isdigit():
             stats[parts[2].strip()] = int(parts[0].strip()) / iters
     return stats
+
+
 def main():
     N = 1024
     cases = [
@@ -68,5 +122,7 @@ def main():
             rows.append([label, f"{ins / 1e6:.1f} M", f"{ins / cyc:.2f}", f"{l1_ld / 1e6:.1f} M", f"{l1_ms / 1e6:.2f} M ({l1_ms / l1_ld * 100:.2f}%)", f"{tlb_ms / 1e6:.3f} M"])
     print("\n=== Hardware PMU Profile (perf stat on P-Core cpu0, AOT -O3 -march=native, Per 1024x1024 Run) ===")
     print(tabulate(rows, headers=["Configuration", "Instructions", "IPC", "L1d Loads", "L1d Misses (Rate)", "dTLB Misses"], tablefmt="github"))
+
+
 if __name__ == "__main__":
     main()
