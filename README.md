@@ -22,7 +22,7 @@
 | 编译框架 | LLVM / MLIR 23.1.5（`llvmorg-23.1.5` 源码自编译，Release + Assertions） |
 | MLIR 组件 | ODS + Verifier、DialectConversion、Greedy Pattern Rewrite、TilingInterface（`scf::tileConsumerAndFuseProducersUsingSCF`）、One-Shot Bufferization、PassPipelineRegistration |
 | 构建 / 测试 | CMake + Ninja、`llvm-lit` + `FileCheck`、`-verify-diagnostics` |
-| 分析 | `perf stat`（PMU 计数）、`-Rpass` / `-Rpass-missed=loop-vectorize`、反汇编 |
+| 分析 | `perf stat`（PMU 计数、`fp_arith_inst_retired` 浮点指令计数）、`perf annotate`、`-Rpass` / `-Rpass-missed=loop-vectorize`、反汇编 |
 | 对照 | NumPy（数值正确性）、PyTorch 2.11 CPU 单线程 / oneMKL（性能上限参照） |
 
 ## 编译管线
@@ -221,7 +221,7 @@ build/bin/tgraph-opt input.mlir --tgraph-to-llvm="tile-m=64 tile-n=64 tile-k=64 
 <summary><b>4. 64³ (i,j,k) 掉回 5 GF/s：之前的向量化其实靠编译器展开</b></summary>
 
 - 16³、32³ 在 (i,j,k) 下还能跑 40 GF/s 左右，是因为长 16 / 32 的 k 循环被 LLVM `-O3` 完全展开，j 循环变成最内层被向量化了。
-- k = 64 超过完全展开阈值，最内层仍是有序浮点归约。`-Rpass-missed=loop-vectorize` 提示内层未向量化，代码退回标量：指令数 3938.3 M，是 64³ (i,k,j) 版本的 10.8 倍。
+- k = 64 超过完全展开阈值，最内层仍是有序浮点归约。`-Rpass-missed=loop-vectorize` 提示内层未向量化，代码退回标量：指令数 3938.3 M，是 64³ (i,k,j) 版本的 10.8 倍。`fp_arith_inst_retired.scalar_single` 每次调用 2147.48 M，正好等于 2 × 1024³，乘和加全部是标量指令。
 - 换成 (i,k,j) 后 j 固定在最内层，不再依赖编译器展开。
 
 </details>
