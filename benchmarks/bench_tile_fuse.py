@@ -137,6 +137,8 @@ func.func @main() {{
     print(f"[Check] All {len(CASES)} configurations match NumPy on {M}x{K} @ {K}x{N} non-uniform inputs (max_abs_err={max_err:.2e})")
 
 
+# NOTE: `passthrough = ["noinline"]` does not take effect with LLVM 23 (see README "关键问题 7").
+# Whether mlir-runner's JIT inlines @kernel has not been checked separately.
 def make_bench_mlir(N: int, warmup: int, iters: int) -> str:
     return f"""
 #map2d = affine_map<(d0, d1) -> (d0, d1)>

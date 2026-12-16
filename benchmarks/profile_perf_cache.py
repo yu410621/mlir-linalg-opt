@@ -11,6 +11,9 @@ MLIR_TRANSLATE = os.path.join(LLVM_BUILD, "bin/mlir-translate")
 CLANG = os.path.join(LLVM_BUILD, "bin/clang")
 
 
+# NOTE: with LLVM 23 the `passthrough = ["noinline"]` attribute below does not reach the
+# generated LLVM IR, so clang inlines @kernel into main. Kept as-is so the README tables stay
+# reproducible; see README "关键问题 7" for the non-inlined comparison.
 def make_aot_mlir(N: int, iters: int) -> str:
     return f"""
 #map2d = affine_map<(d0, d1) -> (d0, d1)>

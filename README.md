@@ -124,7 +124,7 @@ build/bin/tgraph-opt input.mlir --tgraph-to-llvm="tile-m=64 tile-n=64 tile-k=64 
   - 按 `perf` 周期数与耗时推算，测试时运行在约 5.4 GHz，对应单核峰值约 173 GF/s
 - 工具链：LLVM / MLIR 23.1.5。系统 Clang 18.1.3 只用于编译 `tgraph-opt` 本身；被测代码由 `mlir-runner` JIT 或自编译的 23.1.5 版 `clang` 生成
 - 基线：PyTorch 2.11.0 CPU，`torch.set_num_threads(1)`，matmul 走 oneMKL
-- 正确性：被测函数 `@kernel` 标记 `noinline`，输入按行列坐标在运行时生成，避免常量折叠掩盖下标错误；9 组配置在 `35x50 @ 50x45` 上与 NumPy 逐元素一致（`max_abs_err = 9.16e-05`）
+- 正确性：输入按行列坐标在运行时生成，避免常量折叠掩盖下标错误；9 组配置在 `35x50 @ 50x45` 上与 NumPy 逐元素一致（`max_abs_err = 9.16e-05`）。测量程序给 `@kernel` 写的 `noinline` 在 LLVM 23 下没有生效，见关键问题 7
 
 ## 性能结果
 
@@ -177,7 +177,7 @@ build/bin/tgraph-opt input.mlir --tgraph-to-llvm="tile-m=64 tile-n=64 tile-k=64 
 | 只分块不融合 64³ (i,k,j) | 733.7 M | 2.54 | 360.7 M | 25.94 M（7.19%） | 0.006 M |
 | 分块 + 融合 64³ (i,k,j) | 364.3 M | 2.45 | 154.1 M | 52.45 M（34.03%） | 0.004 M |
 
-两张表测的不是同一份机器码：耗时表来自 `mlir-runner` JIT，PMU 表来自 AOT 二进制（按总计数除以迭代次数折算，含少量输入初始化的均摊）。前几个配置由周期数和耗时推算出的频率都在 5.4 GHz 左右；最佳配置按同样频率推算，AOT 版本约 27.5 ms，比 JIT 计时的 31.6 ms 快一些。
+两张表测的不是同一份机器码：耗时表来自 `mlir-runner` JIT，PMU 表来自 AOT 二进制（按总计数除以迭代次数折算，含少量输入初始化的均摊）。前几个配置由周期数和耗时推算出的频率都在 5.4 GHz 左右；最佳配置按同样频率推算，AOT 版本约 27.5 ms，比 JIT 计时的 31.6 ms 快一些。AOT 二进制里 `@kernel` 实际被内联进了 `main`，PMU 表反映的是内联后的代码（见关键问题 7）。
 
 ## 关键问题与分析
 
@@ -234,7 +234,7 @@ build/bin/tgraph-opt input.mlir --tgraph-to-llvm="tile-m=64 tile-n=64 tile-k=64 
 - 两种情况下累加位置不同：
   - 不融合：matmul 直接在 1024×1024 输出矩阵的跨步 subview（行距 4096 B）上累加；
   - 融合：累加块是循环外一块 64×64、64 B 对齐的栈缓冲（`memref.alloca`），相当于对 C 做了一次局部打包。
-- `-Rpass=loop-vectorize` 显示向量交织度从 2 提到 4，同时省掉了尾声对主存的一次往返。
+- PMU 表里融合版的热循环把 C 的一行在整个 k 循环中常驻 `ymm0`–`ymm7`，每次调用只有 2.74 M 次 store（kernel 被内联，见第 7 点）；同时省掉了尾声对主存的一次往返。
 - 另一个可能的因素：栈缓冲不可能和函数参数别名，LLVM 不用再为它生成运行时别名检查。
 - 注意：这两行同时切换了 producer 融合和逐元素融合两个开关。
 
@@ -245,11 +245,55 @@ build/bin/tgraph-opt input.mlir --tgraph-to-llvm="tile-m=64 tile-n=64 tile-k=64 
 
 | 差距 | 现状 | BLAS 的做法 |
 | :--- | :--- | :--- |
-| 寄存器微内核 | 最内层每个 k 都要读写一次栈上的 C tile | 12 个 `ymm` 常驻 6×16 的 C 子块，K 循环结束才写回 |
+| 寄存器微内核 | 只有 1×64：内联后的热循环把 C 的一行留在 8 个 `ymm` 里，但每个 k 要从内存读 8 个 B 向量、只广播 1 次 A，读进来的 B 只用一次；不内联时每个 k 还要读写一次栈上的 C（第 7 点） | 12 个 `ymm` 常驻 6×16 的 C 子块，每个 k 读 2 个 B 向量、广播 6 次 A，做 12 次 FMA，K 循环结束才写回 |
 | B 打包 | B tile 仍带 4096 B 原始行距，最佳配置有 52.45 M 次 L1d 未命中；行距错开到 4352 B 后降到 1.55 M、IPC 从 2.45 升到 3.36，说明这部分基本都是组冲突 | 把 B 块拷成连续布局再算 |
 | FMA | `arith.mulf + arith.addf` 没有 `fastmath<contract>`，生成分开的 `vmulps + vaddps` | 一条 `vfmadd` |
 
 按约 173 GF/s 的单核峰值算，MKL sgemm 达到约 91%，本项目约 39%。
+
+</details>
+
+<details>
+<summary><b>7. <code>noinline</code> 没有生效：AOT 程序里 kernel 被内联，内联版比不内联快 1.87×</b></summary>
+
+- 发现过程：`perf report` 里 `main` 占 99.97%，`perf annotate kernel` 没有样本；`objdump` 显示 `main` 里没有对 `kernel` 的调用。生成的 `.ll` 里 `@kernel` 的 `define` 行没有任何属性：`func.func` 上的 `passthrough = ["noinline"]` 在 LLVM 23 的降级中丢了，改用 `no_inline` 属性结果相同。二进制里的 `kernel` 符号是一份从未被调用的独立副本，只看这个函数的反汇编或 `-Rpass` 记录，看到的不是实际执行的代码。
+- 内联没有删掉计算：最佳配置每次调用的 `fp_arith_inst_retired.256b_packed_single` 为 268.72 M，乘以 8 个通道约 2150 M，等于 2 × 1024³。
+- 对照：在 LLVM IR 上手动给 `@kernel` 补上 `noinline`，用同一份 IR 编出不内联版本（最佳配置，N = 1024，每次调用）：
+
+| | 内联进 `main` | 不内联 |
+| :--- | --: | --: |
+| cycles | 146.00 M | 272.50 M（1.87×） |
+| 指令数 | 363.91 M | 613.50 M |
+| IPC | 2.49 | 2.25 |
+| 加载指令（`mem_inst_retired.all_loads`） | 154.06 M | 337.66 M |
+| 存储指令（`mem_inst_retired.all_stores`） | 2.74 M | 134.99 M |
+
+- 差别在 C 是否留在寄存器里（`perf annotate` 热循环）：
+  - 内联版每个 k：1 条 `vbroadcastss` 广播 A[i][k]，8 条 `vmulps` 直接从内存读 B 的一行（256 B），8 条 `vaddps` 累加到 `ymm0`–`ymm7`，循环里没有栈读写。C 的一行（64 个 float）在 64 次的 k 循环里一直留在寄存器，循环结束才写回；
+  - 不内联版每个 k 都要用 8 条 `vaddps [rsp + …]` 读 C、8 条 `vmovaps [rsp + …]` 写回。
+- 计数和反汇编对得上：每次调用最内层的 (i, k) 步共 1024³ ÷ 64 ≈ 16.8 M 次。不内联时每步写回 8 个 `ymm`，8 × 16.8 M ≈ 134 M 次 store；内联时每 64 步才写回一次，约 2.1 M 次，和实测的 2.74 M 同一量级。内联版每步 9 次加载（1 次广播 A、8 次读 B），约 151 M 次，实测 154.06 M。
+- 排除了参数别名：给不内联版 `@kernel` 的 6 个指针参数都加上 `noalias`，cycles（274.01 M）和 store 数（134.99 M）都没有变化。这里的 `noalias` 只是实验手段：同一个 memref 的 allocated 和 aligned 指针指向同一块内存，不能作为正式写法。
+- 还没查清：为什么只有内联之后，LLVM 才把 C 留在寄存器里。
+- 对本文数据的影响：PMU 表、第 3 点和第 5 点的计数都来自内联版。测量脚本保持原样，以便复现表中数据。JIT 计时脚本用的是同样的写法，kernel 在 JIT 里是否被内联没有单独核实。
+
+复现（在仓库根目录执行，`LLVM_BUILD_DIR` 同上）：
+
+```bash
+CFG="enable-tile-and-fuse=true fuse-producer=true fuse-elementwise=true tile-m=64 tile-n=64 tile-k=64 interchange-ikj=true"
+python3 -c "import sys; sys.path.insert(0, 'benchmarks')
+from profile_perf_cache import make_aot_mlir
+print(make_aot_mlir(1024, 10))" > c7.mlir
+build/bin/tgraph-opt --tgraph-to-llvm="$CFG" c7.mlir -o c7.llvm.mlir
+$LLVM_BUILD_DIR/bin/mlir-translate --mlir-to-llvmir c7.llvm.mlir -o c7.ll
+# define 行没有属性组，行尾是 ") {"，在这里补上 noinline
+sed -E '/^define .*@kernel\(/ s/\) \{$/) noinline {/' c7.ll > c7_noinline.ll
+for f in c7 c7_noinline; do
+  $LLVM_BUILD_DIR/bin/clang -O3 -march=native -Wno-override-module $f.ll -o $f -lm
+  echo "$f: main 里有 $(objdump -d --no-show-raw-insn $f | grep -c 'call.*<kernel>') 处 call kernel"
+  taskset -c 0 perf stat -e cpu_core/cycles/,cpu_core/instructions/ ./$f
+  taskset -c 0 perf stat -e mem_inst_retired.all_loads,mem_inst_retired.all_stores ./$f
+done   # perf stat 给的是 10 次调用的总和（含一次输入初始化），除以 10 得到每次调用的值
+```
 
 </details>
 
